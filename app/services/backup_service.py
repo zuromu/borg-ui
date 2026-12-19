@@ -2156,8 +2156,6 @@ class BackupService:
                 logger.error(error_msg, error=str(e))
                 raise ValueError(error_msg)
 
-            router.validate_local_repository_access()
-
             if should_include_restore_canary(repo_record):
                 canary_path = ensure_restore_canary(repo_record)
                 if str(canary_path) not in source_paths:
@@ -2419,6 +2417,10 @@ class BackupService:
                             job_id=job_id,
                             continue_on_failure=True,
                         )
+
+            # The repository's pre-backup hooks may mount the volume it lives
+            # on (#1761), so its path is checked only once they ran.
+            router.validate_local_repository_access()
 
             self._validate_local_source_paths_exist(
                 source_paths_for_existence_check,
