@@ -17,6 +17,7 @@ from app.database.database import SessionLocal
 from app.database.models import AgentJob, AgentMachine, Repository
 from app.services.notification_service import NotificationService
 from app.services.operations.job_facade import resolve_maintenance_job
+from app.services.job_admission import refused_by_read_work
 from app.services.restore_check_probe import (
     compare_restored_probe_paths,
     is_pattern,
@@ -818,17 +819,41 @@ class RestoreCheckService:
         try:
             archives = await self._agent_list_archives(db, repository)
         except HTTPException as exc:
-            self._finish_agent_restore_check_failure(
-                db,
-                job,
-                job_id,
-                raw_logs,
-                message=f"Could not list archives on the agent: {detail_text(exc.detail)}",
-            )
-            await self._send_completion_notification(
-                db=db, repository=repository, job=job
-            )
-            return
+            if refused_by_read_work(exc, transient_only=True):
+                # Another read operation is in progress (e.g. a deferred archive sync).
+                # Wait briefly and retry the listing instead of failing immediately.
+                for _ in range(3):
+                    await asyncio.sleep(2)
+                    try:
+                        archives = await self._agent_list_archives(db, repository)
+                        break
+                    except HTTPException:
+                        continue
+                else:
+                    # All retries failed; fall through to failure handling.
+                    self._finish_agent_restore_check_failure(
+                        db,
+                        job,
+                        job_id,
+                        raw_logs,
+                        message=f"Could not list archives on the agent: {detail_text(exc.detail)}",
+                    )
+                    await self._send_completion_notification(
+                        db=db, repository=repository, job=job
+                    )
+                    return
+            else:
+                self._finish_agent_restore_check_failure(
+                    db,
+                    job,
+                    job_id,
+                    raw_logs,
+                    message=f"Could not list archives on the agent: {detail_text(exc.detail)}",
+                )
+                await self._send_completion_notification(
+                    db=db, repository=repository, job=job
+                )
+                return
 
         archive = _select_latest_archive(archives, job.archive_name, job.archive_id)
         archive_name = _get_archive_name(archive)
