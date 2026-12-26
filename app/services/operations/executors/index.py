@@ -2,6 +2,7 @@
 Series inference follows spec 6.6 through `app.services.operations.series`.
 """
 
+import asyncio
 import json
 import re
 from datetime import timedelta
@@ -768,20 +769,19 @@ async def run_archive_sync(ctx) -> Outcome:
         # mode, folding its history into its successor first (spec 8.4). One
         # transaction per archive: a run that dies halfway leaves rows the
         # next listing reports again (#1141).
-        from app.services.operations.executors.history import merge_removed_archive
+        from app.services.operations.executors.history import (
+            merge_removed_archive_by_id,
+        )
 
         folds = {"folded": 0, "reset": 0, "dropped": 0}
         fold_failed: list[int] = []
         for archive_id in removed_ids:
-            removed = db.get(Archive, archive_id)
-            if removed is None:
-                continue
             try:
                 # A successor that loses its base waits for a history run, or
                 # takes the state the listing writes below where none will come.
-                outcome = merge_removed_archive(
-                    db,
-                    removed,
+                outcome = await asyncio.to_thread(
+                    merge_removed_archive_by_id,
+                    archive_id,
                     reset_state="skipped" if history_unreachable else "pending",
                 )
             except Exception as exc:
@@ -795,6 +795,8 @@ async def run_archive_sync(ctx) -> Outcome:
                     error=str(exc),
                 )
                 fold_failed.append(archive_id)
+                continue
+            if outcome is None:
                 continue
             folds[outcome] += 1
         if history_unreachable:

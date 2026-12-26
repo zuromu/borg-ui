@@ -1,3 +1,6 @@
+import asyncio
+import threading
+import time
 from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -5,6 +8,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 
 from app.database.models import (
     Archive,
@@ -20,7 +24,11 @@ from app.services.operations.executors import index as index_exec
 
 @pytest.fixture()
 def db():
-    engine = create_engine("sqlite:///:memory:")
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
 
     @event.listens_for(engine, "connect")
     def _fk_on(dbapi_conn, record):
@@ -40,6 +48,21 @@ def db():
         yield session
     finally:
         session.close()
+
+
+@pytest.fixture(autouse=True)
+def _history_session_local(db, monkeypatch):
+    class _NoClose:
+        def __init__(self, session):
+            self._session = session
+
+        def __getattr__(self, name):
+            return getattr(self._session, name)
+
+        def close(self):
+            return None
+
+    monkeypatch.setattr(history, "SessionLocal", lambda: _NoClose(db))
 
 
 @pytest.fixture()
@@ -403,3 +426,33 @@ async def test_a_failed_fold_does_not_fail_the_listing(db, repo, monkeypatch):
     db.refresh(repo)
     assert repo.archive_count == 1
     assert repo.last_backup == keep.start
+
+
+@pytest.mark.unit
+async def test_removed_archive_fold_does_not_block_event_loop(db, repo, monkeypatch):
+    """A slow fold must not block the event loop."""
+    r = _archive(db, repo, "r", 2)
+    s = _archive(db, repo, "s", 3)
+    _row(db, r, "a", "added", after=1)
+    _row(db, s, "a", "removed", before=1)
+
+    heartbeat_ran = threading.Event()
+    blocked = {}
+
+    async def heartbeat():
+        await asyncio.sleep(0.05)
+        heartbeat_ran.set()
+
+    real = history.merge_removed_archive
+
+    def slow_merge(*args, **kwargs):
+        time.sleep(0.25)
+        blocked["value"] = not heartbeat_ran.is_set()
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(history, "merge_removed_archive", slow_merge)
+    task = asyncio.create_task(_sync(db, repo, r, monkeypatch=monkeypatch))
+    hb = asyncio.create_task(heartbeat())
+    await task
+    await hb
+    assert blocked["value"] is False

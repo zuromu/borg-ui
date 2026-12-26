@@ -22,6 +22,7 @@ from app.api.repositories import _prepare_repository_borg_env
 from app.config import settings
 from app.core.borg_diff import ChangeRecord, parse_diff_line, parse_list_line
 from app.core.borg_router import BorgRouter
+from app.database.database import SessionLocal
 from app.database.models import (
     DEFAULT_HISTORY_INDEX_EXCLUDES,
     Archive,
@@ -592,6 +593,24 @@ def merge_removed_archive(
         db.rollback()
         raise
     return outcome
+
+
+def merge_removed_archive_by_id(
+    archive_id: int, *, reset_state: str = "pending"
+) -> str | None:
+    """Run merge_removed_archive in its own session.
+
+    archive_sync runs on the event loop; this wrapper does the synchronous
+    database work in a thread session so the loop stays free.
+    """
+    db = SessionLocal()
+    try:
+        removed = db.get(Archive, archive_id)
+        if removed is None:
+            return None
+        return merge_removed_archive(db, removed, reset_state=reset_state)
+    finally:
+        db.close()
 
 
 async def run_history_merge(ctx) -> Outcome:
