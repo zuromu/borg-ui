@@ -594,6 +594,24 @@ def merge_removed_archive(
     return outcome
 
 
+def merge_removed_archive_by_id(archive_id: int, *, reset_state: str = "pending") -> str:
+    """Run the fold in its own session.
+
+    The fold is synchronous database work; archive_sync runs on the event
+    loop, so it offloads this to a thread to keep the app answering.
+    """
+    from app.database.database import SessionLocal
+
+    db = SessionLocal()
+    try:
+        removed = db.get(Archive, archive_id)
+        if removed is None:
+            return "dropped"
+        return merge_removed_archive(db, removed, reset_state=reset_state)
+    finally:
+        db.close()
+
+
 async def run_history_merge(ctx) -> Outcome:
     """history_merge left every chain: archive_sync deletes the archives its
     listing no longer sees. A row an older version queued finishes here,

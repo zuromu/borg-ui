@@ -19,8 +19,14 @@ from app.services.operations.executors import index as index_exec
 
 
 @pytest.fixture()
-def db():
-    engine = create_engine("sqlite:///:memory:")
+def db(monkeypatch):
+    from sqlalchemy.pool import StaticPool
+
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
 
     @event.listens_for(engine, "connect")
     def _fk_on(dbapi_conn, record):
@@ -35,7 +41,9 @@ def db():
         Base.metadata.create_all(engine)
     finally:
         archive_options["autoincrement"] = original_autoincrement
-    session = sessionmaker(bind=engine)()
+    factory = sessionmaker(bind=engine)
+    monkeypatch.setattr("app.database.database.SessionLocal", factory)
+    session = factory()
     try:
         yield session
     finally:
@@ -403,3 +411,43 @@ async def test_a_failed_fold_does_not_fail_the_listing(db, repo, monkeypatch):
     db.refresh(repo)
     assert repo.archive_count == 1
     assert repo.last_backup == keep.start
+
+
+@pytest.mark.unit
+async def test_fold_runs_off_event_loop(db, repo, monkeypatch):
+    """A slow fold must not block the event loop."""
+    import asyncio
+    import time
+
+    r = _archive(db, repo, "r", 2)
+    _archive(db, repo, "s", 3)
+
+    started = False
+    done = False
+    real = history.merge_removed_archive
+
+    def slow_merge(session, removed, **kwargs):
+        nonlocal started, done
+        started = True
+        time.sleep(0.3)
+        result = real(session, removed, **kwargs)
+        done = True
+        return result
+
+    monkeypatch.setattr(history, "merge_removed_archive", slow_merge)
+
+    ticks = 0
+
+    async def heartbeat():
+        nonlocal ticks
+        for _ in range(80):
+            await asyncio.sleep(0.01)
+            if started and not done:
+                ticks += 1
+
+    out, _ = await asyncio.gather(
+        _sync(db, repo, r, monkeypatch=monkeypatch), heartbeat()
+    )
+    assert out.status == "completed"
+    assert out.result["folded"] == 1
+    assert ticks > 0
