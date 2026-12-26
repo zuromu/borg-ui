@@ -25,6 +25,7 @@ from app.api.repositories import (
 )
 from app.config import settings
 from app.core.borg_router import BorgRouter
+from app.database.database import run_transaction_off_loop
 from app.database.models import (
     AgentJob,
     Archive,
@@ -772,17 +773,23 @@ async def run_archive_sync(ctx) -> Outcome:
 
         folds = {"folded": 0, "reset": 0, "dropped": 0}
         fold_failed: list[int] = []
-        for archive_id in removed_ids:
+        repository_id = repository.id
+        # A successor that loses its base waits for a history run, or takes
+        # the state the listing writes below where none will come.
+        reset_state = "skipped" if history_unreachable else "pending"
+
+        def fold(archive_id: int) -> str | None:
             removed = db.get(Archive, archive_id)
             if removed is None:
-                continue
+                return None
+            return merge_removed_archive(db, removed, reset_state=reset_state)
+
+        for archive_id in removed_ids:
             try:
-                # A successor that loses its base waits for a history run, or
-                # takes the state the listing writes below where none will come.
-                outcome = merge_removed_archive(
-                    db,
-                    removed,
-                    reset_state="skipped" if history_unreachable else "pending",
+                # In a thread: a fold of large histories takes seconds to
+                # minutes, and on the loop nothing else would be answered.
+                outcome = await run_transaction_off_loop(
+                    db, fold, archive_id, keep=(repository,)
                 )
             except Exception as exc:
                 # The fold rolled back and the row stays for the next listing;
@@ -790,13 +797,14 @@ async def run_archive_sync(ctx) -> Outcome:
                 # stats run that depends on it.
                 logger.warning(
                     "folding a removed archive failed",
-                    repository_id=repository.id,
+                    repository_id=repository_id,
                     archive_id=archive_id,
                     error=str(exc),
                 )
                 fold_failed.append(archive_id)
                 continue
-            folds[outcome] += 1
+            if outcome is not None:
+                folds[outcome] += 1
         if history_unreachable:
             # No history run reaches an agent's repository whose agent cannot
             # produce the change listing, so the listing records the state the

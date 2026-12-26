@@ -1,3 +1,5 @@
+import asyncio
+import threading
 from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -5,6 +7,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import QueuePool
 
 from app.database.models import (
     Archive,
@@ -403,3 +406,59 @@ async def test_a_failed_fold_does_not_fail_the_listing(db, repo, monkeypatch):
     db.refresh(repo)
     assert repo.archive_count == 1
     assert repo.last_backup == keep.start
+
+
+@pytest.mark.unit
+async def test_the_loop_keeps_turning_while_an_archive_is_folded(tmp_path, monkeypatch):
+    # A pool whose checkouts can wait, as in production: only there a fold
+    # goes to a thread.
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'fold.db'}",
+        connect_args={"check_same_thread": False},
+        poolclass=QueuePool,
+    )
+    Base.metadata.create_all(engine)
+    db = sessionmaker(bind=engine)()
+    try:
+        repo = Repository(
+            name="r",
+            path="/tmp/r",
+            encryption="none",
+            compression="lz4",
+            borg_version=1,
+        )
+        db.add_all([repo, SystemSettings()])
+        db.commit()
+        r = _archive(db, repo, "r", 2)
+        s = _archive(db, repo, "s", 3)
+        _row(db, r, "a", "added", after=1)
+        _row(db, s, "b", "added", after=2)
+        r_id, s_id = r.id, s.id
+
+        loop = asyncio.get_running_loop()
+        folding = asyncio.Event()
+        answered = threading.Event()
+        fold = history.merge_removed_archive
+
+        def fold_once_answered(*args, **kwargs):
+            loop.call_soon_threadsafe(folding.set)
+            assert answered.wait(timeout=5), "the loop stood still during the fold"
+            return fold(*args, **kwargs)
+
+        async def answer_during_the_fold():
+            await folding.wait()
+            answered.set()
+
+        monkeypatch.setattr(history, "merge_removed_archive", fold_once_answered)
+        request = asyncio.create_task(answer_during_the_fold())
+        out = await _sync(db, repo, r, monkeypatch=monkeypatch)
+        await request
+
+        assert out.status == "completed"
+        assert _counts(out) == {"folded": 1, "reset": 0, "dropped": 0}
+        assert db.get(Archive, r_id) is None
+        paths = [x.path for x in db.query(ArchiveChange).filter_by(archive_id=s_id)]
+        assert sorted(paths) == ["a", "b"]
+    finally:
+        db.close()
+        engine.dispose()
